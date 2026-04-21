@@ -237,9 +237,9 @@ After=network.target
 
 [Service]
 Type=simple
-User=tomas
-WorkingDirectory=/home/tomas/Documents/Projekt/Ham/WSPR
-ExecStart=/usr/bin/python3 /home/tomas/Documents/Projekt/Ham/WSPR/wspr_tci.py \
+User=youruser
+WorkingDirectory=/home/youruser/wspr-tci
+ExecStart=/usr/bin/python3 /home/youruser/wspr-tci/wspr_tci.py \
   SM0ONR JO89 33 30m \
   --host 192.168.1.104 --port 40001 \
   --tx-minutes 4,14,24,34,44,54
