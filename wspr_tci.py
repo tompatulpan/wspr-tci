@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""
+WSPR TX client — CLI entry point.
+
+Encodes and transmits WSPR-2 beacons via:
+  --output tci        Expert Electronics ExpertSDR3 via TCI WebSocket
+  --output soundcard  Local audio device + optional serial PTT
+
+Examples:
+  # TCI (ExpertSDR3 on same machine)
+  python3 wspr_tci.py SM0ONR JO89 10 20m
+
+  # TCI, repeat every 2 minutes, random ±80 Hz offset
+  python3 wspr_tci.py SM0ONR JO89 10 20m --repeat --offset
+
+  # Soundcard, manual PTT
+  python3 wspr_tci.py SM0ONR JO89 10 20m --output soundcard
+
+  # Soundcard with serial RTS PTT on /dev/ttyUSB0
+  python3 wspr_tci.py SM0ONR JO89 10 20m --output soundcard --ptt-port /dev/ttyUSB0 --ptt-type rts
+
+  # List available audio devices and exit
+  python3 wspr_tci.py --list-devices
+"""
+
+import argparse
+import asyncio
+import logging
+import random
+import sys
+from datetime import datetime, timezone
+
+import numpy as np
+
+from wspr_encode import wspr_encode, parse_frequency, BAND_FREQUENCIES
+from audio_gen import generate_wspr_audio, SAMPLE_RATE, TOTAL_SAMPLES
+
+
+# ---------------------------------------------------------------------------
+# Timing helpers
+# ---------------------------------------------------------------------------
+
+def seconds_to_next_even_minute() -> float:
+    """Return seconds until the next even UTC minute boundary (00, 02, 04 ...)."""
+    now = datetime.now(timezone.utc)
+    total_seconds = now.minute * 60 + now.second + now.microsecond / 1e6
+    # WSPR-2 windows start on every even minute
+    remainder = total_seconds % 120
+    wait = 120.0 - remainder
+    if wait < 2.0:
+        # Too close to current boundary — skip to the next one
+        wait += 120.0
+    return wait
+
+
+# ---------------------------------------------------------------------------
+# Main transmit coroutine
+# ---------------------------------------------------------------------------
+
+async def transmit_once(
+    backend,
+    audio: np.ndarray,
+    dial_hz: int,
+    is_async_backend: bool,
+    loop: asyncio.AbstractEventLoop,
+):
+    """
+    Execute one full WSPR transmission sequence:
+        set_frequency → ptt_on → stream_audio → ptt_off
+    """
+    if is_async_backend:
+        await backend.set_frequency(dial_hz)
+        await backend.ptt_on()
+        print(f"[{_now()}] TX start on {dial_hz/1e6:.6f} MHz")
+        await backend.stream_audio(audio)
+        await backend.ptt_off()
+    else:
+        # Soundcard backend is synchronous — run blocking calls in executor
+        await loop.run_in_executor(None, backend.set_frequency, dial_hz)
+        await loop.run_in_executor(None, backend.ptt_on)
+        print(f"[{_now()}] TX start on {dial_hz/1e6:.6f} MHz")
+        await loop.run_in_executor(None, backend.stream_audio, audio)
+        await loop.run_in_executor(None, backend.ptt_off)
+
+    print(f"[{_now()}] TX done")
+
+
+async def run(args):
+    loop = asyncio.get_running_loop()
+
+    # -----------------------------------------------------------------------
+    # Resolve dial frequency
+    # -----------------------------------------------------------------------
+    centre_hz = parse_frequency(args.frequency)
+    af_offset = args.af_offset
+    dial_hz = centre_hz - af_offset
+
+    if args.offset:
+        random.seed()
+
+    # -----------------------------------------------------------------------
+    # Encode WSPR message
+    # -----------------------------------------------------------------------
+    print(f"[{_now()}] Encoding WSPR: {args.callsign} {args.grid} {args.power} dBm  "
+          f"centre={centre_hz/1e6:.4f} MHz  dial={dial_hz/1e6:.6f} MHz  AF base={af_offset} Hz")
+
+    symbols = wspr_encode(args.callsign, args.grid, args.power)
+
+    # -----------------------------------------------------------------------
+    # Create output backend
+    # -----------------------------------------------------------------------
+    is_async_backend = (args.output == "tci")
+
+    if args.output == "tci":
+        from output_tci import OutputTCI
+        backend = OutputTCI(
+            host=args.host,
+            port=args.port,
+            trx_number=args.trx,
+            buffering_ms=args.buffering,
+        )
+        await backend.setup()
+    else:
+        from output_soundcard import OutputSoundcard
+        backend = OutputSoundcard(
+            device=args.device,
+            sample_rate=args.sample_rate,
+            ptt_port=args.ptt_port,
+            ptt_type=args.ptt_type,
+        )
+        await loop.run_in_executor(None, backend.setup)
+
+    try:
+        tx_count = 0
+
+        while True:
+            # ------------------------------------------------------------------
+            # Wait for next even UTC minute
+            # ------------------------------------------------------------------
+            wait = seconds_to_next_even_minute()
+            next_tx = datetime.now(timezone.utc)
+            print(f"[{_now()}] Waiting {wait:.0f} s for next TX window ...")
+            await asyncio.sleep(wait)
+
+            # ------------------------------------------------------------------
+            # Apply random frequency offset (±80 Hz) if requested
+            # ------------------------------------------------------------------
+            tx_dial_hz = dial_hz
+            if args.offset:
+                jitter = random.uniform(-80, 80)
+                tx_dial_hz = int(dial_hz + jitter)
+                print(f"[{_now()}] Frequency offset: {jitter:+.1f} Hz  dial={tx_dial_hz} Hz")
+
+            # ------------------------------------------------------------------
+            # Generate audio (always fresh so offset takes effect)
+            # ------------------------------------------------------------------
+            audio = generate_wspr_audio(symbols, af_base_hz=af_offset + (tx_dial_hz - dial_hz))
+
+            # ------------------------------------------------------------------
+            # Transmit
+            # ------------------------------------------------------------------
+            await transmit_once(backend, audio, tx_dial_hz, is_async_backend, loop)
+            tx_count += 1
+
+            if not args.repeat:
+                break
+
+    finally:
+        if is_async_backend:
+            await backend.close()
+        else:
+            await loop.run_in_executor(None, backend.close)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime('%H:%M:%S')
+
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="WSPR-2 TX beacon — TCI or soundcard output",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+
+    # Positional (required unless --list-devices)
+    p.add_argument("callsign", nargs="?", help="Amateur callsign (e.g. SM0ONR)")
+    p.add_argument("grid",     nargs="?", help="4-char Maidenhead grid (e.g. JO89)")
+    p.add_argument("power",    nargs="?", type=int, help="TX power in dBm (e.g. 10)")
+    p.add_argument("frequency", nargs="?",
+                   help="Band string (20m, 40m, ...) or frequency in Hz")
+
+    # Output backend
+    p.add_argument("--output", choices=["tci", "soundcard"], default="tci",
+                   help="Output backend (default: tci)")
+
+    # TCI options
+    tci = p.add_argument_group("TCI options (--output tci)")
+    tci.add_argument("--host", default="localhost", help="TCI server hostname (default: localhost)")
+    tci.add_argument("--port", type=int, default=40001, help="TCI server port (default: 40001)")
+    tci.add_argument("--trx",  type=int, default=0, help="Transceiver index (default: 0)")
+    tci.add_argument("--buffering", type=int, default=200,
+                     help="TX audio buffering timeout ms (default: 200)")
+
+    # Soundcard options
+    sc = p.add_argument_group("Soundcard options (--output soundcard)")
+    sc.add_argument("--device", default=None,
+                    help="Output device index or name substring (default: system default)")
+    sc.add_argument("--list-devices", action="store_true",
+                    help="List available audio output devices and exit")
+    sc.add_argument("--sample-rate", type=int, default=48000,
+                    help="Output sample rate in Hz (default: 48000)")
+    sc.add_argument("--ptt-port", default=None,
+                    help="Serial port for PTT (e.g. /dev/ttyUSB0)")
+    sc.add_argument("--ptt-type", choices=["rts", "dtr", "none"], default="none",
+                    help="Serial PTT line (default: none = manual/VOX)")
+
+    # Transmission options
+    tx = p.add_argument_group("Transmission options")
+    tx.add_argument("--af-offset", type=float, default=1500.0,
+                    help="AF base tone Hz for symbol 0 (default: 1500). "
+                         "Dial freq = band_centre - af_offset")
+    tx.add_argument("--repeat", action="store_true",
+                    help="Transmit repeatedly on WSPR schedule (every 2 min)")
+    tx.add_argument("--offset", action="store_true",
+                    help="Add random ±80 Hz frequency offset per transmission")
+
+    # Misc
+    p.add_argument("--no-wait", action="store_true",
+                   help="Transmit immediately without waiting for even UTC minute (testing only)")
+    p.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    # Logging
+    level = logging.DEBUG if args.verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(name)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    # --list-devices shortcut (no callsign needed)
+    if args.list_devices:
+        from output_soundcard import list_audio_devices
+        list_audio_devices()
+        sys.exit(0)
+
+    # Validate required positional args
+    missing = [n for n, v in [("callsign", args.callsign), ("grid", args.grid),
+                               ("power", args.power), ("frequency", args.frequency)]
+               if v is None]
+    if missing:
+        parser.error(f"Missing required arguments: {', '.join(missing)}")
+
+    if len(args.grid) < 4:
+        parser.error("Grid must be at least 4 characters (e.g. JO89)")
+
+    # Patch: skip timing wait if --no-wait
+    if args.no_wait:
+        import wspr_tci as _self
+        _self.seconds_to_next_even_minute = lambda: 0.5
+
+    try:
+        asyncio.run(run(args))
+    except KeyboardInterrupt:
+        print(f"\n[{_now()}] Stopped by user")
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
