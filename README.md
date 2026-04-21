@@ -12,17 +12,46 @@ correct 4-FSK modulation, and automatic sample-rate negotiation with ExpertSDR3.
 - TX_CHRONO-driven audio at ExpertSDR3's native 48 kHz — no resampling artefacts
 - Waits for even UTC minute, or custom time slots (e.g. every 10 minutes)
 - Optional random ±80 Hz frequency offset per TX (spread load on the WSPR band)
-- Soundcard backend with serial PTT (RTS/DTR) for non-TCI rigs
+- TCI backend: PTT controlled via TCI protocol — no serial port needed
+- Soundcard backend with optional serial PTT (RTS/DTR) for non-TCI rigs ⚠️ unverified
 
 ## Requirements
 
 ```
-pip install websockets numpy pyaudio pyserial
+# TCI (ExpertSDR3):
+pip install websockets numpy
+
+# Soundcard backend (unverified):
+pip install pyaudio pyserial
 ```
 
 Python 3.10 or later.
 
-## Quick Start
+## Windows Compatibility
+
+The **TCI backend** should work on Windows without changes — Python, asyncio,
+websockets, and numpy are all cross-platform.
+
+The **soundcard backend** (unverified on any platform) uses pyaudio which
+requires PortAudio. On Windows install it via:
+
+```
+pip install pipwin
+pipwin install pyaudio
+```
+
+Serial PTT (soundcard backend only) uses `COMx` notation instead of `/dev/ttyUSB0`:
+
+```bash
+python3 wspr_tci.py SM0ONR JO89 10 30m --output soundcard --ptt-port COM3 --ptt-type rts
+```
+
+> **TCI users:** no PTT configuration needed — PTT is sent as a TCI command over the WebSocket.
+
+The **systemd service** section is Linux-only. On Windows use Task Scheduler
+or [NSSM](https://nssm.cc/) to run the script as a service.
+
+
 
 ### TCI (ExpertSDR3 / SunSDR)
 
@@ -157,7 +186,8 @@ python3 wspr_tci.py SM0ONR JO89 33 10140200 --host 192.168.1.104 --port 40001
 positional arguments:
   callsign              Amateur callsign (e.g. SM0ONR)
   grid                  4-char Maidenhead grid (e.g. JO89)
-  power                 TX power in dBm (e.g. 33)
+  power                 TX power in dBm encoded in the WSPR message (e.g. 33)
+                        Does NOT control the radio's output power — set that manually
   frequency             Band string (30m, 20m, ...) or centre frequency in Hz
 
 TCI options:
@@ -183,6 +213,16 @@ Transmission options:
   --no-wait             TX immediately without waiting (testing)
   -v, --verbose         Enable debug logging
 ```
+
+## TX Output Power
+
+> ⚠️ The `power` argument is **only encoded into the WSPR message** so that
+> receiving stations can report your power level on wspr.rocks. It does **not**
+> control the radio's actual RF output power.
+>
+> Set the transmit power manually in ExpertSDR3 before starting the beacon.
+> Common WSPR power levels (valid dBm values): 0, 3, 7, 10, 13, 17, 20, 23,
+> 27, 30, 33, 37, 40, etc.
 
 ## Running as a systemd Service
 
@@ -226,144 +266,14 @@ sudo journalctl -u wspr-beacon -f
 | `audio_gen.py`        | Phase-continuous 4-FSK audio generator               |
 | `tci_client.py`       | TCI WebSocket client, TX_CHRONO handshake            |
 | `output_tci.py`       | TCI output backend (ExpertSDR3)                      |
-| `output_soundcard.py` | Soundcard output backend (pyaudio + serial PTT)      |
+| `output_soundcard.py` | Soundcard output backend (pyaudio + serial PTT) ⚠️   |
 | `test_scheduler.py`   | Timing unit tests                                    |
 
+> ⚠️ **Soundcard path not yet verified** — `output_soundcard.py` is implemented
+> but has not been tested end-to-end. Use TCI output for confirmed operation.
 
-## Overview
+## Coexistence with WSJT-X
 
-This scheduler starts and stops `wsjtx` to transmit only at specific minute slots:
-- **04**, **14**, **24**, **34**, **44**, **54** minutes past each hour
+If WSJT-X is running and using the same TCI connection, close it before starting
+the beacon — both programs cannot control the VFO and PTT simultaneously.
 
-Since wsjtx doesn't support granular slot control, this script works around it by:
-1. Waiting until 30 seconds before the desired slot
-2. Starting wsjtx
-3. Letting it transmit for 2.5 minutes
-4. Stopping wsjtx
-5. Repeating for the next slot
-
-## Files
-
-- `wspr_scheduler.py` - Main scheduler script
-- `test_scheduler.py` - Test suite to verify timing and process control
-
-## Prerequisites
-
-- Python 3
-- wsjtx installed and accessible via command `wsjtx`
-- wsjtx must be pre-configured with your callsign, frequency, power, etc.
-
-## Usage
-
-### Run the scheduler manually:
-
-```bash
-./wspr_scheduler.py
-```
-
-Or:
-
-```bash
-python3 wspr_scheduler.py
-```
-
-### Stop the scheduler:
-
-Press `Ctrl+C` to stop gracefully.
-
-## Running as a System Service
-
-To have the scheduler start automatically on boot:
-
-1. Create systemd service file:
-
-```bash
-sudo nano /etc/systemd/system/wspr-scheduler.service
-```
-
-2. Add this content:
-
-```ini
-[Unit]
-Description=WSPR Transmission Scheduler
-After=network.target
-
-[Service]
-Type=simple
-User=tomas
-WorkingDirectory=/home/tomas/Documents/Projekt/Ham/WSPR
-ExecStart=/usr/bin/python3 /home/tomas/Documents/Projekt/Ham/WSPR/wspr_scheduler.py
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-```
-
-3. Enable and start the service:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable wspr-scheduler
-sudo systemctl start wspr-scheduler
-```
-
-4. Check status:
-
-```bash
-sudo systemctl status wspr-scheduler
-```
-
-5. View logs:
-
-```bash
-sudo journalctl -u wspr-scheduler -f
-```
-
-## Configuration
-
-To change transmission slots, edit `TRANSMISSION_SLOTS` in `wspr_scheduler.py`:
-
-```python
-TRANSMISSION_SLOTS = [4, 14, 24, 34, 44, 54]  # Minutes
-```
-
-To adjust how long wsjtx runs (default 2.5 minutes):
-
-```python
-TRANSMISSION_DURATION = 150  # seconds
-```
-
-## Testing
-
-Run the test suite to verify timing calculations and process control:
-
-```bash
-./test_scheduler.py
-```
-
-The test will:
-- Show next transmission slots
-- Simulate starting/stopping wsjtx (or use real wsjtx if you choose)
-
-## Troubleshooting
-
-**wsjtx doesn't start:**
-- Check that wsjtx is installed: `which wsjtx`
-- Verify wsjtx works manually: `wsjtx`
-
-**wsjtx doesn't stop properly:**
-- The script uses `terminate()` then `kill()` if needed
-- Check process list: `ps aux | grep wsjtx`
-
-**Service doesn't start:**
-- Check service status: `sudo systemctl status wspr-scheduler`
-- View logs: `sudo journalctl -u wspr-scheduler -xe`
-- Verify Python path: `which python3`
-
-## Notes
-
-- wsjtx must be pre-configured before running the scheduler
-- The scheduler starts wsjtx 30 seconds before each slot to ensure it's ready
-- Transmission duration is set to 2.5 minutes to ensure complete WSPR cycle
-- The script will continuously run, cycling through all configured slots

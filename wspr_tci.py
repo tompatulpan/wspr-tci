@@ -172,8 +172,7 @@ async def run(args):
             else:
                 wait = seconds_to_next_even_minute()
             next_tx = datetime.now(timezone.utc)
-            print(f"[{_now()}] Waiting {wait:.0f} s for next TX window ...")
-            await asyncio.sleep(wait)
+            await _countdown(wait)
 
             # ------------------------------------------------------------------
             # Apply random frequency offset (±80 Hz) if requested
@@ -213,6 +212,20 @@ async def run(args):
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime('%H:%M:%S')
+
+
+async def _countdown(seconds: float) -> None:
+    """Print a live countdown line, updated every second, then clear it."""
+    remaining = seconds
+    while remaining > 1.0:
+        mins, secs = divmod(int(remaining), 60)
+        bar_total = 30
+        filled = bar_total - min(bar_total, int(remaining / seconds * bar_total))
+        bar = "#" * filled + "-" * (bar_total - filled)
+        print(f"\r[{_now()}] Next TX in {mins:02d}:{secs:02d}  [{bar}]", end="", flush=True)
+        await asyncio.sleep(1.0)
+        remaining -= 1.0
+    print()  # newline after countdown clears
 
 
 # ---------------------------------------------------------------------------
