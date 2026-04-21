@@ -61,7 +61,7 @@ def generate_wspr_audio(
     if sample_rate != SAMPLE_RATE:
         # Keep symbol duration exactly 0.682667 s
         samples_per_sym = round(sample_rate * SAMPLES_PER_SYMBOL / SAMPLE_RATE)
-        tone_spacing = sample_rate / SAMPLES_PER_SYMBOL  # stays the same in Hz
+        tone_spacing = SAMPLE_RATE / SAMPLES_PER_SYMBOL  # always 1.4648 Hz (WSPR spec)
 
     total = len(symbols) * samples_per_sym
     audio = np.empty(total, dtype=np.float32)

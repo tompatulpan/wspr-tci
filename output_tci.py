@@ -9,13 +9,9 @@ via WebSocket. Streams audio directly to ExpertSDR3 and controls PTT and VFO.
 import asyncio
 import logging
 import numpy as np
-import struct
 
 from tci_client import TCIClient
-from audio_gen import SAMPLE_RATE, SAMPLES_PER_SYMBOL
-
-# Number of float32 samples per TCI audio packet (~42 ms at 12 kHz)
-_CHUNK_SAMPLES = 512
+from audio_gen import SAMPLE_RATE, SAMPLES_PER_SYMBOL, generate_wspr_audio
 
 
 class OutputTCI:
@@ -58,8 +54,9 @@ class OutputTCI:
         # Start background receive loop (ignores incoming; keeps socket alive)
         asyncio.create_task(self._client.receive_loop())
 
-        # Set buffering before first TX
+        # Set buffering and notify ExpertSDR3 we will provide TX audio
         await self._client.set_audio_buffering(self.buffering_ms)
+        await self._client.audio_start()
         self.logger.info(f"TCI ready. Buffering={self.buffering_ms} ms, mode={self.modulation}")
 
     async def set_frequency(self, dial_hz: int):
@@ -71,8 +68,9 @@ class OutputTCI:
                      (dial = band_centre - af_base_offset, e.g. 14097100 - 1500 = 14095600)
         """
         await self._client.set_modulation(self.modulation)
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.1)
         await self._client.set_vfo(dial_hz)
+        await asyncio.sleep(0.2)   # let ExpertSDR3 process VFO before PTT
         self.logger.info(f"VFO set to {dial_hz} Hz, mode={self.modulation}")
 
     async def ptt_on(self):
@@ -85,35 +83,100 @@ class OutputTCI:
         await self._client.set_trx_tci(False)
         self.logger.info("PTT OFF")
 
-    async def stream_audio(self, audio: np.ndarray):
+    async def stream_audio(self, audio: np.ndarray, src_rate: int = SAMPLE_RATE,
+                           chunk_samples: int = 512):
         """
-        Stream float32 audio to the TCI server in chunks.
+        Stream float32 audio to TCI.
 
-        Pacing: we sleep after each chunk to keep the send rate close to
-        real-time (avoids flooding the server buffer).
+        Waits for the first TX_CHRONO from ExpertSDR3 to learn the required
+        sample rate, resamples if src_rate differs, then responds to each
+        subsequent TX_CHRONO with exactly the requested sample count.
 
         Args:
-            audio: float32 numpy array at SAMPLE_RATE (12 kHz).
+            audio:        float32 numpy array at src_rate.
+            src_rate:     Sample rate of the supplied audio (Hz).
+            chunk_samples: Chunk size used only for the proactive fallback.
         """
-        chunk = _CHUNK_SAMPLES
-        chunk_duration = chunk / SAMPLE_RATE  # seconds
+        # ------------------------------------------------------------------ #
+        # Wait for first TX_CHRONO to learn ExpertSDR3's required sample rate #
+        # ------------------------------------------------------------------ #
+        try:
+            n_req, sr = await asyncio.wait_for(
+                self._client.tx_chrono_queue.get(), timeout=5.0
+            )
+        except asyncio.TimeoutError:
+            self.logger.warning("No TX_CHRONO after 5 s — proactive push")
+            await self._stream_proactive(audio, src_rate, chunk_samples)
+            return
+
+        self.logger.info(f"TX_CHRONO: ExpertSDR3 requests audio at {sr} Hz")
+
+        # ------------------------------------------------------------------ #
+        # Resample only if rates differ                                        #
+        # ------------------------------------------------------------------ #
+        if sr != src_rate:
+            self.logger.info(f"Resampling {src_rate} Hz → {sr} Hz")
+            n_out = round(len(audio) * sr / src_rate)
+            x_in  = np.arange(len(audio), dtype=np.float64)
+            x_out = np.linspace(0.0, len(audio) - 1, n_out)
+            src   = np.interp(x_out, x_in, audio).astype(np.float32)
+        else:
+            self.logger.info(f"Audio rate matches TCI rate ({sr} Hz) — no resampling")
+            src = audio.astype(np.float32)
+
+        total = len(src)
+        pos   = 0
+        duration_s = total / sr
+
+        async def _send(n: int) -> None:
+            nonlocal pos
+            end   = min(pos + n, total)
+            chunk = src[pos:end]
+            if len(chunk) < n:
+                chunk = np.pad(chunk, (0, n - len(chunk)))
+            await self._client.send_audio_chunk(chunk.astype(np.float32).tobytes(), n, sr)
+            pos += n
+
+        # Send the chunk requested by the first TX_CHRONO
+        await _send(n_req)
+
+        deadline = asyncio.get_event_loop().time() + duration_s + 30.0
+        while pos < total:
+            try:
+                n_req, _ = await asyncio.wait_for(
+                    self._client.tx_chrono_queue.get(), timeout=5.0
+                )
+                await _send(n_req)
+            except asyncio.TimeoutError:
+                if asyncio.get_event_loop().time() > deadline:
+                    self.logger.warning("TX_CHRONO timeout — aborting")
+                    break
+                # ExpertSDR3 paused briefly; keep waiting
+                continue
+
+        self.logger.info("Audio streaming complete (TX_CHRONO driven)")
+
+    async def _stream_proactive(
+        self, audio: np.ndarray, sample_rate: int, chunk_samples: int = 512
+    ):
+        """Push audio at real-time pace (fallback when TX_CHRONO never arrives)."""
+        chunk_dur = chunk_samples / sample_rate
         total = len(audio)
-        sent = 0
+        pos   = 0
 
-        self.logger.info(f"Streaming {total} samples ({total/SAMPLE_RATE:.1f} s) in {chunk}-sample chunks")
+        self.logger.info(
+            f"Streaming {total} samples ({total/sample_rate:.1f} s) proactively @ {sample_rate} Hz"
+        )
 
-        while sent < total:
-            end = min(sent + chunk, total)
-            n = end - sent
-            raw = audio[sent:end].astype(np.float32).tobytes()
-            await self._client.send_audio_chunk(raw, n, SAMPLE_RATE)
-            sent = end
+        while pos < total:
+            end = min(pos + chunk_samples, total)
+            n   = end - pos
+            raw = audio[pos:end].astype(np.float32).tobytes()
+            await self._client.send_audio_chunk(raw, n, sample_rate)
+            pos = end
+            await asyncio.sleep(chunk_dur * 0.95)
 
-            # Sleep proportionally so we don't overflow the radio's buffer.
-            # We pace to slightly under real-time to keep the buffer gently filled.
-            await asyncio.sleep(chunk_duration * 0.95)
-
-        self.logger.info("Audio streaming complete")
+        self.logger.info("Audio streaming complete (proactive)")
 
     async def close(self):
         """Disconnect from TCI server."""

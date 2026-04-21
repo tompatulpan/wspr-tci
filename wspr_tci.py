@@ -53,6 +53,35 @@ def seconds_to_next_even_minute() -> float:
     return wait
 
 
+def seconds_to_next_tx_minute(tx_minutes: list[int]) -> float:
+    """
+    Return seconds until the next UTC minute matching one of the values in
+    tx_minutes (0-59).  Example: [4,14,24,34,44,54] fires at :04,:14, etc.
+    """
+    now = datetime.now(timezone.utc)
+    cur_min = now.minute
+    cur_sec = now.second + now.microsecond / 1e6
+
+    # Find the soonest future minute in the list
+    best = None
+    for m in sorted(tx_minutes):
+        # How many whole minutes from now until minute m?
+        delta_min = (m - cur_min) % 60
+        if delta_min == 0:
+            # Same minute — only valid if we're more than 2 s before :00
+            if cur_sec < 58.0:
+                wait = -cur_sec  # negative means "current minute, 0 sec in"
+                # Actually wait until the :00 of this minute = go back in time
+                # → skip to next cycle instead
+                delta_min = 60
+            else:
+                delta_min = 60  # too late, take next cycle
+        wait = delta_min * 60.0 - cur_sec
+        if best is None or wait < best:
+            best = wait
+    return best
+
+
 # ---------------------------------------------------------------------------
 # Main transmit coroutine
 # ---------------------------------------------------------------------------
@@ -60,6 +89,7 @@ def seconds_to_next_even_minute() -> float:
 async def transmit_once(
     backend,
     audio: np.ndarray,
+    audio_sr: int,
     dial_hz: int,
     is_async_backend: bool,
     loop: asyncio.AbstractEventLoop,
@@ -72,7 +102,7 @@ async def transmit_once(
         await backend.set_frequency(dial_hz)
         await backend.ptt_on()
         print(f"[{_now()}] TX start on {dial_hz/1e6:.6f} MHz")
-        await backend.stream_audio(audio)
+        await backend.stream_audio(audio, src_rate=audio_sr)
         await backend.ptt_off()
     else:
         # Soundcard backend is synchronous — run blocking calls in executor
@@ -93,7 +123,7 @@ async def run(args):
     # -----------------------------------------------------------------------
     centre_hz = parse_frequency(args.frequency)
     af_offset = args.af_offset
-    dial_hz = centre_hz - af_offset
+    dial_hz = round(centre_hz - af_offset)  # must be integer for TCI VFO command
 
     if args.offset:
         random.seed()
@@ -135,9 +165,12 @@ async def run(args):
 
         while True:
             # ------------------------------------------------------------------
-            # Wait for next even UTC minute
+            # Wait for next TX window
             # ------------------------------------------------------------------
-            wait = seconds_to_next_even_minute()
+            if args.tx_minutes:
+                wait = seconds_to_next_tx_minute(args.tx_minutes)
+            else:
+                wait = seconds_to_next_even_minute()
             next_tx = datetime.now(timezone.utc)
             print(f"[{_now()}] Waiting {wait:.0f} s for next TX window ...")
             await asyncio.sleep(wait)
@@ -152,14 +185,20 @@ async def run(args):
                 print(f"[{_now()}] Frequency offset: {jitter:+.1f} Hz  dial={tx_dial_hz} Hz")
 
             # ------------------------------------------------------------------
-            # Generate audio (always fresh so offset takes effect)
+            # Generate audio (TCI: 48 kHz native — no resampling needed)
             # ------------------------------------------------------------------
-            audio = generate_wspr_audio(symbols, af_base_hz=af_offset + (tx_dial_hz - dial_hz))
+            if args.output == "tci":
+                audio = generate_wspr_audio(symbols, af_base_hz=af_offset,
+                                            sample_rate=48000)
+                audio_sr = 48000
+            else:
+                audio = generate_wspr_audio(symbols, af_base_hz=af_offset)
+                audio_sr = SAMPLE_RATE
 
             # ------------------------------------------------------------------
             # Transmit
             # ------------------------------------------------------------------
-            await transmit_once(backend, audio, tx_dial_hz, is_async_backend, loop)
+            await transmit_once(backend, audio, audio_sr, tx_dial_hz, is_async_backend, loop)
             tx_count += 1
 
             if not args.repeat:
@@ -226,6 +265,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "Dial freq = band_centre - af_offset")
     tx.add_argument("--repeat", action="store_true",
                     help="Transmit repeatedly on WSPR schedule (every 2 min)")
+    tx.add_argument("--tx-minutes", type=str, default=None,
+                    metavar="MIN[,MIN,...]",
+                    help="Comma-separated UTC minute(s) to TX on, implies --repeat. "
+                         "E.g. '4,14,24,34,44,54' fires at :04, :14, ... each hour")
     tx.add_argument("--offset", action="store_true",
                     help="Add random ±80 Hz frequency offset per transmission")
 
@@ -240,6 +283,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main():
     parser = build_parser()
     args = parser.parse_args()
+
+    # Parse --tx-minutes into a sorted list of ints
+    if args.tx_minutes:
+        try:
+            args.tx_minutes = sorted({int(m.strip()) for m in args.tx_minutes.split(',')})
+            if not all(0 <= m <= 59 for m in args.tx_minutes):
+                raise ValueError
+        except ValueError:
+            parser.error("--tx-minutes must be comma-separated integers 0-59 (e.g. '4,14,24,34,44,54')")
+        args.repeat = True  # --tx-minutes implies repeat
+    else:
+        args.tx_minutes = None
 
     # Logging
     level = logging.DEBUG if args.verbose else logging.INFO

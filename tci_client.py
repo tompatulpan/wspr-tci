@@ -7,9 +7,15 @@ Handles connection, command sending, and response parsing.
 """
 
 import asyncio
+import struct
 import websockets
 import logging
 from typing import Optional, Callable
+
+# TCI Stream header constants
+_STREAM_HEADER_FMT = '<8I8I'    # 16 uint32s = 64 bytes
+_STREAM_HEADER_SIZE = struct.calcsize(_STREAM_HEADER_FMT)
+_TX_CHRONO_TYPE = 3             # ExpertSDR3 requests audio at this type
 
 
 class TCIClient:
@@ -36,7 +42,10 @@ class TCIClient:
         # State tracking (read from TCI server on connect)
         self.drive_level = 0  # Drive level (%), set from server on connect
         self.current_mode = None  # Current modulation mode (CW, USB, LSB, etc.)
-        
+
+        # Queue for TX_CHRONO frames from ExpertSDR3: (n_samples, sample_rate)
+        self.tx_chrono_queue: asyncio.Queue = asyncio.Queue()
+
         # Callbacks for events
         self.on_ready: Optional[Callable] = None
         self.on_disconnect: Optional[Callable] = None
@@ -149,20 +158,22 @@ class TCIClient:
                 
                 # Check if this is a binary frame (IQ/audio stream)
                 if isinstance(message, bytes):
-                    # Binary frames are typically 64+ bytes (StreamHeader + data)
-                    # Text commands are usually < 100 bytes and ASCII
-                    if len(message) >= 64:
-                        # This is a binary stream packet (IQ_STREAM, RX_AUDIO_STREAM, etc.)
-                        # Skip it - we don't need audio/IQ data for CW control
-                        self.logger.debug(f"Skipping binary stream packet ({len(message)} bytes)")
-                        continue
-                    else:
-                        # Short binary message - try to decode as text
+                    if len(message) >= _STREAM_HEADER_SIZE:
                         try:
-                            message = message.decode('utf-8')
-                        except UnicodeDecodeError:
-                            self.logger.warning(f"Received non-UTF8 binary data ({len(message)} bytes), skipping")
-                            continue
+                            fields = struct.unpack_from('<8I', message[:32])
+                            # fields: receiver, sample_rate, format, codec, crc, length, type, channels
+                            stream_type = fields[6]
+                            if stream_type == _TX_CHRONO_TYPE:
+                                n_samples = fields[5]
+                                sr        = fields[1]
+                                self.logger.debug(
+                                    f"TX_CHRONO: {n_samples} samples @ {sr} Hz"
+                                )
+                                await self.tx_chrono_queue.put((n_samples, sr))
+                            # type=1 (RX_AUDIO_STREAM) arrives continuously — ignore silently
+                        except Exception as e:
+                            self.logger.debug(f"Error parsing binary frame: {e}")
+                    continue
                 
                 # Process text command
                 if not message:
@@ -340,7 +351,7 @@ class TCIClient:
         Args:
             freq_hz: Dial frequency in Hz.
         """
-        await self.send_command(f"VFO:{self.trx_number},0,{freq_hz}")
+        await self.send_command(f"VFO:{self.trx_number},0,{round(freq_hz)}")
 
     async def set_modulation(self, mode: str):
         """
@@ -367,6 +378,19 @@ class TCIClient:
             await self.send_command(f"TRX:{self.trx_number},true,tci")
         else:
             await self.send_command(f"TRX:{self.trx_number},false")
+
+    async def audio_start(self, trx: int | None = None):
+        """
+        Notify ExpertSDR3 that we are ready to provide TX audio.
+
+        Must be sent before the first TX_AUDIO_STREAM frame so ExpertSDR3
+        opens the audio pipeline.  See TCI v2.0 and freedv-tci reference.
+
+        Args:
+            trx: Transceiver index (defaults to self.trx_number).
+        """
+        t = self.trx_number if trx is None else trx
+        await self.send_command(f"AUDIO_START:{t}")
 
     async def set_audio_buffering(self, ms: int):
         """
@@ -402,13 +426,12 @@ class TCIClient:
             n_samples:   Number of samples in this chunk.
             sample_rate: Sample rate in Hz (default 12000).
         """
-        import struct as _struct
-
         FLOAT32 = 3
         TX_AUDIO_STREAM = 2
 
-        header = _struct.pack(
-            '<9I8I',           # 9 regular uint32 + 8 reserved uint32
+        # Stream struct: 8 named uint32 fields + 8 reserved uint32 = 64 bytes total
+        header = struct.pack(
+            '<8I8I',
             self.trx_number,   # receiver
             sample_rate,       # sample_rate
             FLOAT32,           # format
@@ -417,9 +440,7 @@ class TCIClient:
             n_samples,         # length
             TX_AUDIO_STREAM,   # type
             1,                 # channels (mono)
-            0,                 # reserved[0]
-            # reserved[1..7]
-            0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,  # reserv[0..7]
         )
         frame = header + samples
 

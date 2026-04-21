@@ -46,11 +46,19 @@ def _pack_callsign(call: str) -> tuple[int, int]:
     call = call.upper().strip()
 
     def char_val(c: str) -> int:
+        """36-symbol alphabet for callsign prefix chars (before the digit)."""
         if c.isdigit():
             return ord(c) - ord('0')
         if c == ' ':
             return 36
         return ord(c) - ord('A') + 10
+
+    def char_val_suffix(c: str) -> int:
+        """27-symbol alphabet for callsign suffix chars (after the digit).
+        WSPR standard: A=0 .. Z=25, space=26."""
+        if c == ' ':
+            return 26
+        return ord(c) - ord('A')
 
     nadd = 0
     ng = 0
@@ -99,9 +107,9 @@ def _pack_callsign(call: str) -> tuple[int, int]:
     n1 = cval(call, i - 2) if i >= 2 else 36
     n1 = 36 * n1 + (cval(call, i - 1) if i >= 1 else 36)
     n1 = 10 * n1 + (ord(call[i]) - ord('0'))
-    n1 = 27 * n1 + (char_val(rest[0]) if len(rest) > 0 else 26)
-    n1 = 27 * n1 + (char_val(rest[1]) if len(rest) > 1 else 26)
-    n1 = 27 * n1 + (char_val(rest[2]) if len(rest) > 2 else 26)
+    n1 = 27 * n1 + (char_val_suffix(rest[0]) if len(rest) > 0 else 26)
+    n1 = 27 * n1 + (char_val_suffix(rest[1]) if len(rest) > 1 else 26)
+    n1 = 27 * n1 + (char_val_suffix(rest[2]) if len(rest) > 2 else 26)
 
     return n1, nadd, ng
 
