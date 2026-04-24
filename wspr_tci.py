@@ -38,6 +38,49 @@ from audio_gen import generate_wspr_audio, SAMPLE_RATE, TOTAL_SAMPLES
 
 
 # ---------------------------------------------------------------------------
+# Terminal color helpers (ANSI, disabled when not a TTY)
+# ---------------------------------------------------------------------------
+
+_RESET  = "\033[0m"
+_RED    = "\033[31m"
+_YELLOW = "\033[33m"
+_USE_COLOR = sys.stderr.isatty()
+
+
+def _warn(msg: str) -> None:
+    """Print a yellow warning line to stdout."""
+    if _USE_COLOR:
+        print(f"{_YELLOW}{msg}{_RESET}")
+    else:
+        print(msg)
+
+
+def _error(msg: str) -> None:
+    """Print a red error line to stdout."""
+    if _USE_COLOR:
+        print(f"{_RED}{msg}{_RESET}")
+    else:
+        print(msg)
+
+
+class _ColorFormatter(logging.Formatter):
+    """Logging formatter that colorizes WARNING and ERROR lines."""
+    _LEVEL_COLORS = {
+        logging.WARNING:  _YELLOW,
+        logging.ERROR:    _RED,
+        logging.CRITICAL: _RED,
+    }
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        if _USE_COLOR:
+            color = self._LEVEL_COLORS.get(record.levelno, "")
+            if color:
+                return f"{color}{text}{_RESET}"
+        return text
+
+
+# ---------------------------------------------------------------------------
 # Timing helpers
 # ---------------------------------------------------------------------------
 
@@ -180,9 +223,13 @@ async def run(args):
             # if still not up when the TX window arrives, skip this window.
             # ------------------------------------------------------------------
             if is_async_backend and not backend.is_connected:
-                print(f"[{_now()}] TCI not connected — skipping TX window")
+                _warn(f"[{_now()}] TCI not connected — skipping TX window")
                 if not args.repeat:
                     break
+                # Sleep past the current window boundary so the next
+                # seconds_to_next_*() call returns a full 2-minute wait
+                # instead of near-zero, which would cause a spin loop.
+                await asyncio.sleep(5.0)
                 continue
 
             # ------------------------------------------------------------------
@@ -212,7 +259,7 @@ async def run(args):
                 await transmit_once(backend, audio, audio_sr, tx_dial_hz, is_async_backend, loop)
                 tx_count += 1
             except Exception as e:
-                print(f"[{_now()}] TX error: {e}")
+                _error(f"[{_now()}] TX error: {e}")
                 if not args.repeat:
                     raise
                 continue
@@ -328,12 +375,13 @@ def main():
 
     # Logging
     level = logging.DEBUG if args.verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(name)s %(levelname)s %(message)s",
+    handler = logging.StreamHandler()
+    handler.setFormatter(_ColorFormatter(
+        fmt="%(asctime)s %(name)s %(levelname)s %(message)s",
         datefmt="%H:%M:%SZ",
-    )
+    ))
     logging.Formatter.converter = time.gmtime
+    logging.basicConfig(level=level, handlers=[handler])
 
     # --list-devices shortcut (no callsign needed)
     if args.list_devices:
