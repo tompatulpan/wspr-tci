@@ -176,16 +176,14 @@ async def run(args):
             await _countdown(wait)
 
             # ------------------------------------------------------------------
-            # TCI: check connection; reconnect if lost during the wait
+            # TCI: background reconnect runs automatically on disconnect;
+            # if still not up when the TX window arrives, skip this window.
             # ------------------------------------------------------------------
             if is_async_backend and not backend.is_connected:
-                print(f"[{_now()}] TCI disconnected — attempting reconnect …")
-                if not await backend.reconnect():
-                    print(f"[{_now()}] Reconnect failed — skipping this TX window")
-                    if not args.repeat:
-                        break
-                    continue
-                print(f"[{_now()}] TCI reconnected")
+                print(f"[{_now()}] TCI not connected — skipping TX window")
+                if not args.repeat:
+                    break
+                continue
 
             # ------------------------------------------------------------------
             # Apply random frequency offset (±80 Hz) if requested

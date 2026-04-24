@@ -42,6 +42,7 @@ class OutputTCI:
         self.modulation = modulation
         self.buffering_ms = buffering_ms
         self._client = TCIClient(host, port, trx_number)
+        self._reconnect_task: "asyncio.Task | None" = None
         self.logger = logging.getLogger("OutputTCI")
 
     async def setup(self):
@@ -50,6 +51,9 @@ class OutputTCI:
         ok = await self._client.connect(timeout=10.0)
         if not ok:
             raise ConnectionError(f"Failed to connect to TCI server at {self.host}:{self.port}")
+
+        # Register auto-reconnect callback
+        self._client.on_disconnect = self._schedule_reconnect
 
         # Start background receive loop (ignores incoming; keeps socket alive)
         asyncio.create_task(self._client.receive_loop())
@@ -183,18 +187,21 @@ class OutputTCI:
         """True if the TCI client is connected and ready."""
         return self._client.ready
 
-    async def reconnect(self, max_retries: int = 12, retry_delay: float = 10.0) -> bool:
-        """
-        Attempt to reconnect to the TCI server after a connection loss.
+    def _schedule_reconnect(self) -> None:
+        """Called by on_disconnect — starts a background reconnect task if not already running."""
+        if self._reconnect_task is None or self._reconnect_task.done():
+            self.logger.warning("Connection lost — starting background reconnect")
+            self._reconnect_task = asyncio.create_task(self._auto_reconnect())
 
-        Args:
-            max_retries:  Number of connection attempts before giving up.
-            retry_delay:  Seconds to wait between attempts.
-
-        Returns:
-            True if reconnected successfully, False if all attempts failed.
+    async def _auto_reconnect(self, max_retries: int = 12, retry_delay: float = 10.0) -> None:
         """
-        await self._client.disconnect()  # ensure clean state before retry
+        Background reconnect loop.  Runs in an asyncio task so the scheduler
+        countdown continues uninterrupted while reconnect attempts happen in
+        parallel.
+        """
+        # Silence the callback on the dying client to prevent recursive re-entry
+        self._client.on_disconnect = None
+        await self._client.disconnect()
 
         for attempt in range(1, max_retries + 1):
             self.logger.warning(
@@ -204,21 +211,23 @@ class OutputTCI:
                 self._client = TCIClient(self.host, self.port, self.trx_number)
                 ok = await self._client.connect(timeout=10.0)
                 if ok:
+                    self._client.on_disconnect = self._schedule_reconnect  # restore for next drop
                     asyncio.create_task(self._client.receive_loop())
                     await self._client.set_audio_buffering(self.buffering_ms)
                     await self._client.audio_start()
                     self.logger.info("Reconnected to TCI server")
-                    return True
+                    return
             except Exception as e:
                 self.logger.error(f"Reconnect attempt {attempt} failed: {e}")
 
             if attempt < max_retries:
-                self.logger.info(f"Retrying in {retry_delay:.0f} s …")
+                self.logger.warning(f"Retrying in {retry_delay:.0f} s …")
                 await asyncio.sleep(retry_delay)
 
-        self.logger.error("All reconnect attempts failed")
-        return False
+        self.logger.error("All reconnect attempts failed — will retry on next TX window check")
 
     async def close(self):
         """Disconnect from TCI server."""
+        if self._reconnect_task and not self._reconnect_task.done():
+            self._reconnect_task.cancel()
         await self._client.disconnect()
