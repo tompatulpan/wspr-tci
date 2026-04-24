@@ -28,6 +28,7 @@ import asyncio
 import logging
 import random
 import sys
+import time
 from datetime import datetime, timezone
 
 import numpy as np
@@ -175,6 +176,18 @@ async def run(args):
             await _countdown(wait)
 
             # ------------------------------------------------------------------
+            # TCI: check connection; reconnect if lost during the wait
+            # ------------------------------------------------------------------
+            if is_async_backend and not backend.is_connected:
+                print(f"[{_now()}] TCI disconnected — attempting reconnect …")
+                if not await backend.reconnect():
+                    print(f"[{_now()}] Reconnect failed — skipping this TX window")
+                    if not args.repeat:
+                        break
+                    continue
+                print(f"[{_now()}] TCI reconnected")
+
+            # ------------------------------------------------------------------
             # Apply random frequency offset (±80 Hz) if requested
             # ------------------------------------------------------------------
             tx_dial_hz = dial_hz
@@ -197,8 +210,14 @@ async def run(args):
             # ------------------------------------------------------------------
             # Transmit
             # ------------------------------------------------------------------
-            await transmit_once(backend, audio, audio_sr, tx_dial_hz, is_async_backend, loop)
-            tx_count += 1
+            try:
+                await transmit_once(backend, audio, audio_sr, tx_dial_hz, is_async_backend, loop)
+                tx_count += 1
+            except Exception as e:
+                print(f"[{_now()}] TX error: {e}")
+                if not args.repeat:
+                    raise
+                continue
 
             if not args.repeat:
                 break
@@ -211,7 +230,7 @@ async def run(args):
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).strftime('%H:%M:%S')
+    return datetime.now(timezone.utc).strftime('%H:%M:%SZ')
 
 
 async def _countdown(seconds: float) -> None:
@@ -314,8 +333,9 @@ def main():
     logging.basicConfig(
         level=level,
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
-        datefmt="%H:%M:%S",
+        datefmt="%H:%M:%SZ",
     )
+    logging.Formatter.converter = time.gmtime
 
     # --list-devices shortcut (no callsign needed)
     if args.list_devices:

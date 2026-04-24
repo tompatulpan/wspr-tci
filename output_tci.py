@@ -71,17 +71,17 @@ class OutputTCI:
         await asyncio.sleep(0.1)
         await self._client.set_vfo(dial_hz)
         await asyncio.sleep(0.2)   # let ExpertSDR3 process VFO before PTT
-        self.logger.info(f"VFO set to {dial_hz} Hz, mode={self.modulation}")
+        self.logger.debug(f"VFO set to {dial_hz} Hz, mode={self.modulation}")
 
     async def ptt_on(self):
         """Enable PTT with TCI audio as signal source."""
         await self._client.set_trx_tci(True)
-        self.logger.info("PTT ON (TCI audio source)")
+        self.logger.debug("PTT ON (TCI audio source)")
 
     async def ptt_off(self):
         """Disable PTT, return to RX."""
         await self._client.set_trx_tci(False)
-        self.logger.info("PTT OFF")
+        self.logger.debug("PTT OFF")
 
     async def stream_audio(self, audio: np.ndarray, src_rate: int = SAMPLE_RATE,
                            chunk_samples: int = 512):
@@ -109,19 +109,19 @@ class OutputTCI:
             await self._stream_proactive(audio, src_rate, chunk_samples)
             return
 
-        self.logger.info(f"TX_CHRONO: ExpertSDR3 requests audio at {sr} Hz")
+        self.logger.debug(f"TX_CHRONO: ExpertSDR3 requests audio at {sr} Hz")
 
         # ------------------------------------------------------------------ #
         # Resample only if rates differ                                        #
         # ------------------------------------------------------------------ #
         if sr != src_rate:
-            self.logger.info(f"Resampling {src_rate} Hz → {sr} Hz")
+            self.logger.debug(f"Resampling {src_rate} Hz → {sr} Hz")
             n_out = round(len(audio) * sr / src_rate)
             x_in  = np.arange(len(audio), dtype=np.float64)
             x_out = np.linspace(0.0, len(audio) - 1, n_out)
             src   = np.interp(x_out, x_in, audio).astype(np.float32)
         else:
-            self.logger.info(f"Audio rate matches TCI rate ({sr} Hz) — no resampling")
+            self.logger.debug(f"Audio rate matches TCI rate ({sr} Hz) — no resampling")
             src = audio.astype(np.float32)
 
         total = len(src)
@@ -154,7 +154,7 @@ class OutputTCI:
                 # ExpertSDR3 paused briefly; keep waiting
                 continue
 
-        self.logger.info("Audio streaming complete (TX_CHRONO driven)")
+        self.logger.debug("Audio streaming complete (TX_CHRONO driven)")
 
     async def _stream_proactive(
         self, audio: np.ndarray, sample_rate: int, chunk_samples: int = 512
@@ -164,7 +164,7 @@ class OutputTCI:
         total = len(audio)
         pos   = 0
 
-        self.logger.info(
+        self.logger.debug(
             f"Streaming {total} samples ({total/sample_rate:.1f} s) proactively @ {sample_rate} Hz"
         )
 
@@ -176,7 +176,48 @@ class OutputTCI:
             pos = end
             await asyncio.sleep(chunk_dur * 0.95)
 
-        self.logger.info("Audio streaming complete (proactive)")
+        self.logger.debug("Audio streaming complete (proactive)")
+
+    @property
+    def is_connected(self) -> bool:
+        """True if the TCI client is connected and ready."""
+        return self._client.ready
+
+    async def reconnect(self, max_retries: int = 12, retry_delay: float = 10.0) -> bool:
+        """
+        Attempt to reconnect to the TCI server after a connection loss.
+
+        Args:
+            max_retries:  Number of connection attempts before giving up.
+            retry_delay:  Seconds to wait between attempts.
+
+        Returns:
+            True if reconnected successfully, False if all attempts failed.
+        """
+        await self._client.disconnect()  # ensure clean state before retry
+
+        for attempt in range(1, max_retries + 1):
+            self.logger.warning(
+                f"Reconnect attempt {attempt}/{max_retries} to {self.host}:{self.port}"
+            )
+            try:
+                self._client = TCIClient(self.host, self.port, self.trx_number)
+                ok = await self._client.connect(timeout=10.0)
+                if ok:
+                    asyncio.create_task(self._client.receive_loop())
+                    await self._client.set_audio_buffering(self.buffering_ms)
+                    await self._client.audio_start()
+                    self.logger.info("Reconnected to TCI server")
+                    return True
+            except Exception as e:
+                self.logger.error(f"Reconnect attempt {attempt} failed: {e}")
+
+            if attempt < max_retries:
+                self.logger.info(f"Retrying in {retry_delay:.0f} s …")
+                await asyncio.sleep(retry_delay)
+
+        self.logger.error("All reconnect attempts failed")
+        return False
 
     async def close(self):
         """Disconnect from TCI server."""
